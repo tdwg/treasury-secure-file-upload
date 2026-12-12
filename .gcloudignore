@@ -1,0 +1,8 @@
+*
+!package.json
+!server.mjs
+!drive.mjs
+!document.mjs
+!assets/
+assets/*
+!assets/form.html

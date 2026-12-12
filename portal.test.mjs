@@ -1,0 +1,216 @@
+import assert from "node:assert/strict";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import test from "node:test";
+import { MAX_FILE_BYTES } from "./document.mjs";
+import { createDrive } from "./drive.mjs";
+import { createPortal } from "./server.mjs";
+
+const SITE = "https://www.tdwg.example";
+const API = "https://backend.example";
+const locations = {
+  PORTAL_DRIVE_ROOT: "test-shared-drive",
+  PORTAL_INTAKE_PARENT: "test-intake-folder",
+  PORTAL_FORM_ID: "test-payment-form",
+};
+const { PORTAL_DRIVE_ROOT: DRIVE_ROOT, PORTAL_INTAKE_PARENT: INTAKE_PARENT } = locations;
+const PDF = new TextEncoder().encode("%PDF-1.7\n%%EOF");
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+function fixture() {
+  const keys = ["folder-one", "folder-two"];
+  const folders = new Set(keys);
+  const env = {
+    ...locations,
+    PORTAL_FRONTEND_ORIGIN: SITE,
+    PORTAL_SECRET: randomBytes(48).toString("base64url"),
+  };
+  const uploads = [];
+  const portal = createPortal({
+    drive: () => ({
+      isIntakeFolder: async (folder) => folders.has(folder),
+      allocateId: async (folder) => folder + "-id",
+      upload: async (...args) => uploads.push(args),
+      paymentForm: async () => new TextEncoder().encode("Sample Word response"),
+    }),
+  });
+  const request = (path, init = {}) => portal.fetch(new Request(API + path, {
+    ...init, headers: { Origin: SITE, ...init.headers },
+  }), env);
+  async function session(key = keys[0]) {
+    const response = await request("/api/session", { method: "POST", body: key });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    assert.equal(response.headers.get("Access-Control-Allow-Origin"), SITE);
+    assert.equal(response.headers.get("Set-Cookie"), null);
+    const { session, html } = await response.json();
+    assert.match(html, /id="documents"/);
+    assert.ok(!html.includes(key));
+    assert.doesNotMatch(html, /google|folder-one|folder-two/i);
+    return { "X-TDWG-Session": session };
+  }
+  async function ticket(headers) {
+    const response = await request("/api/ticket", { method: "POST", headers });
+    assert.equal(response.status, 200);
+    return (await response.json()).ticket;
+  }
+  const file = (headers, grant, body = PDF, filename = "claim.pdf") => request("/api/file", {
+    method: "POST", body, headers: {
+      ...headers, "X-TDWG-Ticket": grant, "Content-Type": "application/octet-stream", "X-TDWG-Filename": filename,
+    },
+  });
+  return { request, keys, session, ticket, file, uploads, folders, env };
+}
+
+test("the API withholds the upload form until invitation validation", async () => {
+  const { request } = await fixture();
+  for (const body of ["", "wrong", INTAKE_PARENT, DRIVE_ROOT, "a".repeat(201)]) {
+    const response = await request("/api/session", { method: "POST", body });
+    assert.equal(response.status, 404);
+    assert.doesNotMatch(await response.text(), /id="documents"/);
+  }
+  for (const path of ["ticket", "file", "payment-request.docx"]) {
+    assert.equal((await request("/api/" + path, { method: path.endsWith("docx") ? "GET" : "POST" })).status, 403);
+  }
+});
+
+test("the API allows cross-origin requests only from the configured TDWG origin", async () => {
+  const { request, keys } = await fixture();
+  const preflight = await request("/api/file", { method: "OPTIONS", headers: {
+    "Access-Control-Request-Method": "POST",
+    "Access-Control-Request-Headers": "content-type,x-tdwg-session,x-tdwg-ticket,x-tdwg-filename",
+  } });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get("Access-Control-Allow-Origin"), SITE);
+  assert.equal(preflight.headers.get("Vary"), "Origin");
+  assert.match(preflight.headers.get("Access-Control-Allow-Headers"), /X-TDWG-Session/);
+  assert.equal(preflight.headers.get("Access-Control-Allow-Credentials"), null);
+  const denied = await request("/api/session", {
+    method: "POST", body: keys[0], headers: { Origin: "https://another.example" },
+  });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.headers.get("Access-Control-Allow-Origin"), null);
+  assert.equal((await request("/api/different", { method: "OPTIONS" })).status, 404);
+});
+
+test("the authorized payment form response has no storage provider URL or redirect", async () => {
+  const { request, session } = await fixture();
+  const response = await request("/api/payment-request.docx", { headers: await session() });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("Content-Disposition"), /TDWG-Payment-Request-Form\.docx/);
+  assert.equal(response.headers.get("Location"), null);
+  assert.equal(await response.text(), "Sample Word response");
+});
+
+test("uploads are bound to the assigned folder and the current invitation session", async () => {
+  const { keys, session, ticket, file, uploads } = await fixture();
+  const first = await session();
+  const grant = await ticket(first);
+  const second = await session(keys[1]);
+  assert.equal((await file({ ...first, Origin: "https://another.example" }, grant)).status, 403);
+  assert.equal((await file(second, grant)).status, 403);
+  assert.equal(uploads.length, 0);
+  const response = await file(second, await ticket(second), PDF, encodeURIComponent("費用.pdf"));
+  assert.deepEqual(await response.json(), { saved: true });
+  assert.deepEqual(uploads, [["folder-two", "folder-two-id", {
+    name: "費用.pdf", mimeType: "application/pdf", bytes: PDF,
+  }]]);
+});
+
+test("invalid and oversized files never reach the storage adapter", async () => {
+  const { session, ticket, file, uploads } = await fixture();
+  const headers = await session();
+  const grant = await ticket(headers);
+  assert.equal((await file(headers, grant, new Uint8Array([0]))).status, 415);
+  assert.equal((await file(headers, grant, new Uint8Array(MAX_FILE_BYTES + 1))).status, 413);
+  assert.equal(uploads.length, 0);
+});
+
+test("invalid, expired, or moved-folder sessions cannot download the payment form", async () => {
+  const { keys, folders, session, env, request } = fixture();
+  const headers = await session();
+  const [, expires, nonce, signature] = headers["X-TDWG-Session"].split(".");
+  const expiredAt = String(Date.now() - 1000);
+  const expiredSignature = createHmac("sha256", env.PORTAL_SECRET)
+    .update(JSON.stringify(["session", keys[0], expiredAt, nonce])).digest("base64url");
+  for (const token of [
+    [keys[1], expires, nonce, signature].join("."),
+    [keys[0], expiredAt, nonce, expiredSignature].join("."),
+  ]) {
+    const response = await request("/api/payment-request.docx", { headers: { "X-TDWG-Session": token } });
+    assert.equal(response.status, 403);
+  }
+  folders.delete(keys[0]);
+  assert.equal((await request("/api/payment-request.docx", { headers })).status, 403);
+  assert.equal((await request("/api/session", { method: "POST", body: keys[0] })).status, 404);
+});
+
+test("invalid or missing runtime Drive locations fail closed", () => {
+  for (const env of [{}, { ...locations, PORTAL_FORM_ID: "https://example.com/form" },
+    { ...locations, PORTAL_INTAKE_PARENT: DRIVE_ROOT }]) {
+    assert.throws(() => createDrive(env), /distinct Drive IDs/);
+  }
+});
+
+test("the server uses a Drive-scoped token and verifies a duplicate-free shared-drive retry", async () => {
+  const account = "tdwg-drive@tdwg-example.iam.gserviceaccount.com";
+  const child = {
+    driveId: DRIVE_ROOT, parents: [INTAKE_PARENT], trashed: false,
+    mimeType: "application/vnd.google-apps.folder", capabilities: { canAddChildren: true },
+  };
+  let candidate = child;
+  let creates = 0;
+  let tokenExchanges = 0;
+  const drive = createDrive({ ...locations, PORTAL_DRIVE_ACCOUNT: account }, async (resource, options) => {
+    const url = new URL(resource);
+    if (url.hostname === "metadata.google.internal") {
+      assert.equal(options.headers["Metadata-Flavor"], "Google");
+      return Response.json({ access_token: "runtime-token" });
+    }
+    if (url.hostname === "iamcredentials.googleapis.com") {
+      tokenExchanges++;
+      assert.match(decodeURIComponent(url.pathname), new RegExp(account + ":generateAccessToken$"));
+      assert.equal(options.headers.Authorization, "Bearer runtime-token");
+      assert.deepEqual(JSON.parse(options.body).scope, ["https://www.googleapis.com/auth/drive"]);
+      return Response.json({ accessToken: "drive-token", expireTime: new Date(Date.now() + 3_600_000).toISOString() });
+    }
+    assert.equal(options.headers.Authorization, "Bearer drive-token");
+    if (url.pathname === `/drive/v3/files/${locations.PORTAL_FORM_ID}/export`) {
+      assert.match(url.searchParams.get("mimeType"), /wordprocessingml/);
+      return new Response("Exported payment form");
+    }
+    assert.equal(url.searchParams.get("supportsAllDrives"), "true");
+    if (url.pathname.endsWith("/folder")) return Response.json(candidate);
+    if (url.pathname.endsWith("/unknown")) return new Response(null, { status: 404 });
+    if (url.pathname.startsWith("/upload/")) {
+      creates++;
+      assert.match(new TextDecoder().decode(options.body), /"parents":\["folder"\]/);
+      assert.match(new TextDecoder().decode(options.body), /%PDF-1\.7/);
+      return new Response(null, { status: 409 });
+    }
+    return Response.json({
+      driveId: DRIVE_ROOT, parents: ["folder"], trashed: false, name: "claim.pdf", sha256Checksum: sha256(PDF),
+    });
+  });
+  const file = { name: "claim.pdf", mimeType: "application/pdf", bytes: PDF };
+  assert.equal(await new Response(await drive.paymentForm()).text(), "Exported payment form");
+  assert.equal(await drive.isIntakeFolder(INTAKE_PARENT), false);
+  assert.equal(await drive.isIntakeFolder("unknown"), false);
+  for (const item of [
+    { ...child, parents: [DRIVE_ROOT] },
+    { ...child, parents: ["nested-parent"] },
+    { ...child, driveId: "another-drive" },
+    { ...child, trashed: true },
+    { ...child, mimeType: "application/vnd.google-apps.shortcut" },
+    { ...child, capabilities: { canAddChildren: false } },
+  ]) {
+    candidate = item;
+    assert.equal(await drive.isIntakeFolder("folder"), false);
+  }
+  await assert.rejects(drive.upload("folder", "file", file), { status: 403 });
+  assert.equal(creates, 0);
+  candidate = child;
+  assert.equal(await drive.isIntakeFolder("folder"), true);
+  await drive.upload("folder", "file", file);
+  await assert.rejects(drive.upload("folder", "file", { ...file, name: "wrong.pdf" }), /Conflicting upload/);
+  assert.equal(tokenExchanges, 1);
+});
