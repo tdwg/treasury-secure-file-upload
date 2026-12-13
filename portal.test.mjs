@@ -42,10 +42,11 @@ function fixture(origin = SITE) {
     assert.equal(response.headers.get("Cache-Control"), "no-store");
     assert.equal(response.headers.get("Access-Control-Allow-Origin"), origin);
     assert.equal(response.headers.get("Set-Cookie"), null);
-    const { session, html } = await response.json();
-    assert.match(html, /id="documents"/);
-    assert.ok(!html.includes(key));
-    assert.doesNotMatch(html, /google|folder-one|folder-two/i);
+    const payload = await response.json();
+    assert.deepEqual(Object.keys(payload).sort(), ["maxFileBytes", "session"]);
+    assert.equal(payload.maxFileBytes, MAX_FILE_BYTES);
+    const { session } = payload;
+    assert.equal(typeof session, "string");
     return { "X-TDWG-Session": session };
   }
   async function ticket(headers) {
@@ -61,12 +62,12 @@ function fixture(origin = SITE) {
   return { request, keys, session, ticket, file, uploads, folders, env };
 }
 
-test("the API withholds the upload form until invitation validation", async () => {
+test("the API requires a valid invitation before issuing an upload session", async () => {
   const { request } = await fixture();
   for (const body of ["", "wrong", INTAKE_PARENT, DRIVE_ROOT, "a".repeat(201)]) {
     const response = await request("/api/session", { method: "POST", body });
     assert.equal(response.status, 404);
-    assert.doesNotMatch(await response.text(), /id="documents"/);
+    assert.equal((await response.json()).session, undefined);
   }
   for (const path of ["ticket", "file", "payment-request.docx"]) {
     assert.equal((await request("/api/" + path, { method: path.endsWith("docx") ? "GET" : "POST" })).status, 403);

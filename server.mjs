@@ -1,5 +1,4 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -50,8 +49,7 @@ async function startSession(request, env, destination) {
   const expires = String(Date.now() + SESSION_AGE);
   const signature = sign(secret, ["session", folder, expires, nonce]);
   const session = [folder, expires, nonce, signature].join(".");
-  const html = await readFile(new URL("./assets/form.html", import.meta.url), "utf8");
-  return Response.json({ session, html, maxFileBytes: MAX_FILE_BYTES });
+  return Response.json({ session, maxFileBytes: MAX_FILE_BYTES });
 }
 
 function sessionFor(request, env) {
