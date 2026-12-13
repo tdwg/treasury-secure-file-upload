@@ -4,7 +4,7 @@ This repository contains the backend for TDWG’s invitation-only payment reques
 
 ## Deployment
 
-Pushes to this repository’s `main` branch automatically deploy through Cloud Build to the `tdwg-secure-upload` service in TDWG’s **Secure Upload** Google Cloud project. [Open the project in Google Cloud](https://console.cloud.google.com/run?project=secure-upload-517523)
+Pushes to this repository’s `main` branch automatically deploy through Cloud Build to the `tdwg-secure-upload` service in TDWG’s **[Secure Upload](https://console.cloud.google.com/run?project=secure-upload-517523)** Google Cloud project.
 
 ## Inviting someone to upload
 
