@@ -19,7 +19,6 @@ const DEVELOPMENT_ORIGINS = new Set([
 ]);
 const SIGNATURE = /^[A-Za-z0-9_-]{43}$/;
 const NONCE = /^[a-f0-9-]{36}$/;
-const SESSION_AGE = 30 * 60_000;
 const invitationMessage = "Use a valid invitation link from the TDWG Treasurer.";
 
 function sessionSecret(secret) {
@@ -46,23 +45,24 @@ async function startSession(request, env, destination) {
 
   const secret = sessionSecret(env.PORTAL_SECRET);
   const nonce = randomUUID();
-  const expires = String(Date.now() + SESSION_AGE);
-  const signature = sign(secret, ["session", folder, expires, nonce]);
-  const session = [folder, expires, nonce, signature].join(".");
+  const signature = sign(secret, ["session", folder, nonce]);
+  const session = [folder, nonce, signature].join(".");
   return Response.json({ session, maxFileBytes: MAX_FILE_BYTES });
 }
 
 function sessionFor(request, env) {
   const token = request.headers.get("X-TDWG-Session");
   const fields = token?.split(".") ?? [];
-  const [folder, expires, nonce, signature] = fields;
+  const signature = fields.pop();
+  const [folder] = fields;
+  // Earlier signed sessions include a timestamp before the nonce.
   if (
-    fields.length !== 4 || !DRIVE_ID.test(folder) || folder === env.PORTAL_INTAKE_PARENT || !NONCE.test(nonce)
-    || !/^\d{13}$/.test(expires) || Number(expires) <= Date.now()
+    (fields.length !== 2 && fields.length !== 3) ||
+    !DRIVE_ID.test(folder) || folder === env.PORTAL_INTAKE_PARENT || !NONCE.test(fields.at(-1))
   ) return null;
 
   const secret = sessionSecret(env.PORTAL_SECRET);
-  if (!verify(secret, signature, ["session", folder, expires, nonce])) return null;
+  if (!verify(secret, signature, ["session", ...fields])) return null;
   return { folder, secret, token };
 }
 

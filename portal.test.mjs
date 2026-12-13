@@ -142,20 +142,26 @@ test("invalid and oversized files never reach the storage adapter", async () => 
   assert.equal(uploads.length, 0);
 });
 
-test("invalid, expired, or moved-folder sessions cannot download the payment form", async () => {
-  const { keys, folders, session, env, request } = fixture();
+test("signed sessions work after 30 minutes and still require an active folder", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const { keys, folders, session, ticket, file, env, request } = fixture();
   const headers = await session();
-  const [, expires, nonce, signature] = headers["X-TDWG-Session"].split(".");
-  const expiredAt = String(Date.now() - 1000);
-  const expiredSignature = createHmac("sha256", env.PORTAL_SECRET)
-    .update(JSON.stringify(["session", keys[0], expiredAt, nonce])).digest("base64url");
-  for (const token of [
-    [keys[1], expires, nonce, signature].join("."),
-    [keys[0], expiredAt, nonce, expiredSignature].join("."),
-  ]) {
-    const response = await request("/api/payment-request.docx", { headers: { "X-TDWG-Session": token } });
-    assert.equal(response.status, 403);
-  }
+  const [, nonce, signature] = headers["X-TDWG-Session"].split(".");
+  const uploadTicket = await ticket(headers);
+  const legacyExpiry = String(Date.now() + 30 * 60_000);
+  const legacySignature = createHmac("sha256", env.PORTAL_SECRET)
+    .update(JSON.stringify(["session", keys[0], legacyExpiry, nonce])).digest("base64url");
+  const legacySession = [keys[0], legacyExpiry, nonce, legacySignature].join(".");
+
+  t.mock.timers.tick(31 * 60_000);
+  assert.equal((await request("/api/payment-request.docx", { headers })).status, 200);
+  assert.equal((await file(headers, uploadTicket)).status, 200);
+  assert.equal((await request("/api/payment-request.docx", {
+    headers: { "X-TDWG-Session": legacySession },
+  })).status, 200);
+  assert.equal((await request("/api/payment-request.docx", {
+    headers: { "X-TDWG-Session": [keys[1], nonce, signature].join(".") },
+  })).status, 403);
   folders.delete(keys[0]);
   assert.equal((await request("/api/payment-request.docx", { headers })).status, 403);
   assert.equal((await request("/api/session", { method: "POST", body: keys[0] })).status, 404);
