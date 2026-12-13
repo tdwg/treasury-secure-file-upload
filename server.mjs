@@ -13,6 +13,11 @@ const API_METHODS = new Map([
   ["/api/file", "POST"],
   ["/api/payment-request.docx", "GET"],
 ]);
+const DEVELOPMENT_ORIGINS = new Set([
+  "https://dev.tdwg.org",
+  "http://127.0.0.1:4000",
+  "http://localhost:4000",
+]);
 const SIGNATURE = /^[A-Za-z0-9_-]{43}$/;
 const NONCE = /^[a-f0-9-]{36}$/;
 const SESSION_AGE = 30 * 60_000;
@@ -79,7 +84,7 @@ export function createPortal({ drive = createDrive } = {}) {
   return {
     async fetch(request, env) {
       const origin = request.headers.get("Origin");
-      if (!origin || origin !== env.PORTAL_FRONTEND_ORIGIN) {
+      if (!origin || (origin !== env.PORTAL_FRONTEND_ORIGIN && !DEVELOPMENT_ORIGINS.has(origin))) {
         return secure(Response.json({ message: "Page unavailable." }, { status: 403 }));
       }
       try {

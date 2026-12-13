@@ -16,7 +16,7 @@ const { PORTAL_DRIVE_ROOT: DRIVE_ROOT, PORTAL_INTAKE_PARENT: INTAKE_PARENT } = l
 const PDF = new TextEncoder().encode("%PDF-1.7\n%%EOF");
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-function fixture() {
+function fixture(origin = SITE) {
   const keys = ["folder-one", "folder-two"];
   const folders = new Set(keys);
   const env = {
@@ -34,13 +34,13 @@ function fixture() {
     }),
   });
   const request = (path, init = {}) => portal.fetch(new Request(API + path, {
-    ...init, headers: { Origin: SITE, ...init.headers },
+    ...init, headers: { Origin: origin, ...init.headers },
   }), env);
   async function session(key = keys[0]) {
     const response = await request("/api/session", { method: "POST", body: key });
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("Cache-Control"), "no-store");
-    assert.equal(response.headers.get("Access-Control-Allow-Origin"), SITE);
+    assert.equal(response.headers.get("Access-Control-Allow-Origin"), origin);
     assert.equal(response.headers.get("Set-Cookie"), null);
     const { session, html } = await response.json();
     assert.match(html, /id="documents"/);
@@ -73,22 +73,38 @@ test("the API withholds the upload form until invitation validation", async () =
   }
 });
 
-test("the API allows cross-origin requests only from the configured TDWG origin", async () => {
-  const { request, keys } = await fixture();
-  const preflight = await request("/api/file", { method: "OPTIONS", headers: {
-    "Access-Control-Request-Method": "POST",
-    "Access-Control-Request-Headers": "content-type,x-tdwg-session,x-tdwg-ticket,x-tdwg-filename",
-  } });
-  assert.equal(preflight.status, 204);
-  assert.equal(preflight.headers.get("Access-Control-Allow-Origin"), SITE);
-  assert.equal(preflight.headers.get("Vary"), "Origin");
-  assert.match(preflight.headers.get("Access-Control-Allow-Headers"), /X-TDWG-Session/);
-  assert.equal(preflight.headers.get("Access-Control-Allow-Credentials"), null);
-  const denied = await request("/api/session", {
-    method: "POST", body: keys[0], headers: { Origin: "https://another.example" },
-  });
-  assert.equal(denied.status, 403);
-  assert.equal(denied.headers.get("Access-Control-Allow-Origin"), null);
+test("the TDWG sites and local Jekyll can open an invitation and upload", async () => {
+  for (const origin of [SITE, "https://dev.tdwg.org", "http://127.0.0.1:4000", "http://localhost:4000"]) {
+    const { request, session, ticket, file, uploads } = fixture(origin);
+    const preflight = await request("/api/file", { method: "OPTIONS", headers: {
+      "Access-Control-Request-Method": "POST",
+      "Access-Control-Request-Headers": "content-type,x-tdwg-session,x-tdwg-ticket,x-tdwg-filename",
+    } });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get("Access-Control-Allow-Origin"), origin);
+    assert.equal(preflight.headers.get("Vary"), "Origin");
+    assert.match(preflight.headers.get("Access-Control-Allow-Headers"), /X-TDWG-Session/);
+    assert.equal(preflight.headers.get("Access-Control-Allow-Credentials"), null);
+
+    const noInvitation = await request("/api/session", { method: "POST", body: "" });
+    assert.equal(noInvitation.status, 404);
+    const headers = await session();
+    const response = await file(headers, await ticket(headers));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("Access-Control-Allow-Origin"), origin);
+    assert.equal(uploads.length, 1);
+  }
+});
+
+test("the API rejects unlisted origins", async () => {
+  const { request, keys } = fixture();
+  for (const origin of ["https://dev.tdwg.org.example", "http://dev.tdwg.org", "http://localhost:4001", "null", ""]) {
+    const denied = await request("/api/session", {
+      method: "POST", body: keys[0], headers: { Origin: origin },
+    });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.headers.get("Access-Control-Allow-Origin"), null);
+  }
   assert.equal((await request("/api/different", { method: "OPTIONS" })).status, 404);
 });
 
