@@ -5,13 +5,3 @@ This repository contains the backend for TDWG’s invitation-only payment reques
 ## Deployment
 
 Pushes to this repository’s `main` branch automatically deploy through Cloud Build to the `tdwg-secure-upload` service in TDWG’s **[Secure Upload](https://console.cloud.google.com/run?project=secure-upload-517523)** Google Cloud project.
-
-## Inviting someone to upload
-
-Create a subfolder directly inside the TDWG Treasurer Drive `RecieptUploads` Folder. Copy the ID after `/folders/` from the new subfolder’s URL and use it in place of `FOLDER_ID`.
-
-| Site | Invitation link |
-| --- | --- |
-| Production | `https://www.tdwg.org/secure-upload/#key=FOLDER_ID` |
-| Dev | `https://dev.tdwg.org/secure-upload/#key=FOLDER_ID` |
-| Localhost | `http://127.0.0.1:4000/secure-upload/#key=FOLDER_ID` |
