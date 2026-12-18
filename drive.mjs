@@ -79,6 +79,32 @@ export function createDrive(env, request = globalThis.fetch) {
       return ids[0];
     },
 
+    async verifySubmission(folder, ids) {
+      await requireIntakeFolder(folder);
+      const items = await Promise.all(ids.map(id => fileMetadata(id, "driveId,parents,trashed,mimeType")));
+      const paymentTypes = ["application/pdf", WORD_MIME];
+      const receiptTypes = ["application/pdf", "image/jpeg", "image/png"];
+      if (!items.every((item, index) => insideFolder(item, folder)
+          && (index === 0 ? paymentTypes : receiptTypes).includes(item.mimeType))) {
+        throw new PortalError(400, "The uploaded documents could not be confirmed.");
+      }
+    },
+
+    async confirmationSent(id) {
+      const metadata = await fileMetadata(id, "appProperties");
+      return metadata.appProperties?.confirmationSent === "true";
+    },
+
+    async markConfirmationSent(id) {
+      await readJson(await call(FILES + "/" + encodeURIComponent(id), {
+        fields: "id", supportsAllDrives: "true",
+      }, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ appProperties: { confirmationSent: "true" } }),
+      }));
+    },
+
     async upload(folder, id, file) {
       await requireIntakeFolder(folder);
       const boundary = "tdwg-" + crypto.randomUUID();
@@ -102,11 +128,12 @@ export function createDrive(env, request = globalThis.fetch) {
         const item = await fileMetadata(id, "driveId,parents,trashed,name,sha256Checksum");
         const checksum = createHash("sha256").update(file.bytes).digest("hex");
         if (insideFolder(item, folder) && item.name === file.name && item.sha256Checksum === checksum) {
-          return;
+          return false;
         }
         throw new Error("Conflicting upload.");
       }
       if ((await readJson(response)).id !== id) throw new Error("Upload was not confirmed.");
+      return true;
     },
   };
 }

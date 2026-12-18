@@ -5,11 +5,13 @@ import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 import { createDrive, driveLocations, DRIVE_ID, MAX_DRIVE_ID_LENGTH } from "./drive.mjs";
 import { readBytes, readDocument, MAX_FILE_BYTES, PortalError } from "./document.mjs";
+import { readSubmission, sendConfirmation } from "./confirmation.mjs";
 
 const API_METHODS = new Map([
   ["/api/session", "POST"],
   ["/api/ticket", "POST"],
   ["/api/file", "POST"],
+  ["/api/complete", "POST"],
   ["/api/payment-request.docx", "GET"],
 ]);
 const DEVELOPMENT_ORIGINS = new Set([
@@ -47,7 +49,10 @@ async function startSession(request, env, destination) {
   const nonce = randomUUID();
   const signature = sign(secret, ["session", folder, nonce]);
   const session = [folder, nonce, signature].join(".");
-  return Response.json({ session, maxFileBytes: MAX_FILE_BYTES });
+  const id = await destination.allocateId(folder);
+  if (!DRIVE_ID.test(id)) throw new Error("Invalid allocated ID.");
+  const confirmationTicket = id + "." + sign(secret, ["confirmation", id, session]);
+  return Response.json({ session, maxFileBytes: MAX_FILE_BYTES, confirmationTicket });
 }
 
 function sessionFor(request, env) {
@@ -78,7 +83,16 @@ function secure(response, origin) {
   return new Response(response.body, { status: response.status, headers });
 }
 
-export function createPortal({ drive = createDrive } = {}) {
+function ticketId(session, ticket, purpose) {
+  const [id, signature, extra] = (ticket ?? "").split(".");
+  if (!DRIVE_ID.test(id) || extra !== undefined
+      || !verify(session.secret, signature, [purpose, id, session.token])) {
+    throw new PortalError(403, "Open your invitation link again to start a new upload session.");
+  }
+  return id;
+}
+
+export function createPortal({ drive = createDrive, email = sendConfirmation } = {}) {
   return {
     async fetch(request, env) {
       const origin = request.headers.get("Origin");
@@ -130,11 +144,35 @@ export function createPortal({ drive = createDrive } = {}) {
       return Response.json({ ticket: id + "." + signature });
     }
 
-    const [id, signature, extra] = (request.headers.get("X-TDWG-Ticket") ?? "").split(".");
-    if (!DRIVE_ID.test(id) || extra !== undefined
-        || !verify(session.secret, signature, ["file", id, session.token])) {
-      throw new PortalError(403, "Open your invitation link again to start a new upload session.");
+    if (path === "/api/complete") {
+      const submission = await readSubmission(request);
+      const id = ticketId(session, submission.confirmationTicket, "confirmation");
+      const files = submission.files.map(ticket => ticketId(session, ticket, "file"));
+      if (new Set(files).size !== files.length) {
+        throw new PortalError(400, "Check your selected documents.");
+      }
+      await destination.verifySubmission(session.folder, files);
+      const record = {
+        name: "Submission details.json",
+        mimeType: "application/json",
+        bytes: new TextEncoder().encode(JSON.stringify({ ...submission.contact, files }, null, 2)),
+      };
+      // Drive's generated ID makes creating the submission record an atomic claim.
+      // Only the request that creates it can send an email.
+      const created = await destination.upload(session.folder, id, record);
+      if (!created) return Response.json({ confirmationSent: await destination.confirmationSent(id) });
+      let confirmationSent = false;
+      try {
+        await email(env, submission.contact);
+        confirmationSent = true;
+        await destination.markConfirmationSent(id);
+      } catch {
+        console.warn("Submission confirmation could not be sent or recorded.");
+      }
+      return Response.json({ confirmationSent });
     }
+
+    const id = ticketId(session, request.headers.get("X-TDWG-Ticket"), "file");
     const file = await readDocument(request);
     await destination.upload(session.folder, id, file);
     return Response.json({ saved: true });

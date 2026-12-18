@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import test from "node:test";
-import { MAX_FILE_BYTES } from "./document.mjs";
+import { MAX_FILE_BYTES, PortalError } from "./document.mjs";
 import { createDrive } from "./drive.mjs";
 import { createPortal } from "./server.mjs";
+import { sendConfirmation } from "./confirmation.mjs";
 
 const SITE = "https://www.tdwg.example";
 const API = "https://backend.example";
@@ -16,7 +17,7 @@ const { PORTAL_DRIVE_ROOT: DRIVE_ROOT, PORTAL_INTAKE_PARENT: INTAKE_PARENT } = l
 const PDF = new TextEncoder().encode("%PDF-1.7\n%%EOF");
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-function fixture(origin = SITE) {
+function fixture(origin = SITE, emailAvailable = true) {
   const keys = ["folder-one", "folder-two"];
   const folders = new Set(keys);
   const env = {
@@ -25,13 +26,32 @@ function fixture(origin = SITE) {
     PORTAL_SECRET: randomBytes(48).toString("base64url"),
   };
   const uploads = [];
+  const sent = [];
+  const confirmations = new Map();
+  const sentRecords = new Set();
+  let nextId = 0;
   const portal = createPortal({
     drive: () => ({
       isIntakeFolder: async (folder) => folders.has(folder),
-      allocateId: async (folder) => folder + "-id",
-      upload: async (...args) => uploads.push(args),
+      allocateId: async (folder) => folder + "-id-" + ++nextId,
+      upload: async (...args) => {
+        if (uploads.some((entry) => entry[1] === args[1])) return false;
+        uploads.push(args);
+        return true;
+      },
+      verifySubmission: async (folder, ids) => {
+        if (!ids.every(id => uploads.some(entry => entry[0] === folder && entry[1] === id))) {
+          throw new PortalError(400, "The uploaded documents could not be confirmed.");
+        }
+      },
+      confirmationSent: async id => sentRecords.has(id),
+      markConfirmationSent: async id => sentRecords.add(id),
       paymentForm: async () => new TextEncoder().encode("Sample Word response"),
     }),
+    email: async (_env, contact) => {
+      if (!emailAvailable) throw new Error("Email unavailable.");
+      sent.push(contact);
+    },
   });
   const request = (path, init = {}) => portal.fetch(new Request(API + path, {
     ...init, headers: { Origin: origin, ...init.headers },
@@ -43,10 +63,11 @@ function fixture(origin = SITE) {
     assert.equal(response.headers.get("Access-Control-Allow-Origin"), origin);
     assert.equal(response.headers.get("Set-Cookie"), null);
     const payload = await response.json();
-    assert.deepEqual(Object.keys(payload).sort(), ["maxFileBytes", "session"]);
+    assert.deepEqual(Object.keys(payload).sort(), ["confirmationTicket", "maxFileBytes", "session"]);
     assert.equal(payload.maxFileBytes, MAX_FILE_BYTES);
     const { session } = payload;
     assert.equal(typeof session, "string");
+    confirmations.set(session, payload.confirmationTicket);
     return { "X-TDWG-Session": session };
   }
   async function ticket(headers) {
@@ -59,7 +80,12 @@ function fixture(origin = SITE) {
       ...headers, "X-TDWG-Ticket": grant, "Content-Type": "application/octet-stream", "X-TDWG-Filename": filename,
     },
   });
-  return { request, keys, session, ticket, file, uploads, folders, env };
+  const complete = (headers, files, contact = { givenName: "Jane", familyName: "Example", email: "jane@example.com" }) =>
+    request("/api/complete", {
+      method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ ...contact, confirmationTicket: confirmations.get(headers["X-TDWG-Session"]), files }),
+    });
+  return { request, keys, session, ticket, file, uploads, folders, env, sent, complete };
 }
 
 test("the API requires a valid invitation before issuing an upload session", async () => {
@@ -69,7 +95,7 @@ test("the API requires a valid invitation before issuing an upload session", asy
     assert.equal(response.status, 404);
     assert.equal((await response.json()).session, undefined);
   }
-  for (const path of ["ticket", "file", "payment-request.docx"]) {
+  for (const path of ["ticket", "file", "complete", "payment-request.docx"]) {
     assert.equal((await request("/api/" + path, { method: path.endsWith("docx") ? "GET" : "POST" })).status, 403);
   }
 });
@@ -126,11 +152,69 @@ test("uploads are bound to the assigned folder and the current invitation sessio
   assert.equal((await file({ ...first, Origin: "https://another.example" }, grant)).status, 403);
   assert.equal((await file(second, grant)).status, 403);
   assert.equal(uploads.length, 0);
-  const response = await file(second, await ticket(second), PDF, encodeURIComponent("費用.pdf"));
+  const secondGrant = await ticket(second);
+  const response = await file(second, secondGrant, PDF, encodeURIComponent("費用.pdf"));
   assert.deepEqual(await response.json(), { saved: true });
-  assert.deepEqual(uploads, [["folder-two", "folder-two-id", {
+  assert.deepEqual(uploads, [["folder-two", secondGrant.split(".")[0], {
     name: "費用.pdf", mimeType: "application/pdf", bytes: PDF,
   }]]);
+});
+
+test("confirmation requires saved files and sends only once per submission", async () => {
+  const { session, ticket, file, complete, uploads, sent } = fixture();
+  const headers = await session();
+  const requestForm = await ticket(headers);
+  const receipt = await ticket(headers);
+  assert.equal((await file(headers, requestForm)).status, 200);
+  assert.equal((await complete(headers, [requestForm, receipt])).status, 400);
+  assert.equal(sent.length, 0);
+  assert.equal((await file(headers, receipt)).status, 200);
+  assert.equal((await complete(headers, [requestForm, receipt], {
+    givenName: "Jane", familyName: "", email: "jane@example.com",
+  })).status, 400);
+  const concurrent = await Promise.all([
+    complete(headers, [requestForm, receipt]),
+    complete(headers, [requestForm, receipt]),
+  ]);
+  assert.ok(concurrent.every(response => response.status === 200));
+  assert.deepEqual(await (await complete(headers, [requestForm, receipt])).json(), { confirmationSent: true });
+  assert.deepEqual(sent, [{ givenName: "Jane", familyName: "Example", email: "jane@example.com" }]);
+  assert.equal(uploads.length, 3);
+  const record = JSON.parse(new TextDecoder().decode(uploads[2][2].bytes));
+  assert.equal(record.email, "jane@example.com");
+  assert.equal(record.files.length, 2);
+});
+
+test("a failed confirmation email leaves the finished submission in Drive", async () => {
+  const { session, ticket, file, complete, uploads, sent } = fixture(SITE, false);
+  const headers = await session();
+  const grant = await ticket(headers);
+  assert.equal((await file(headers, grant)).status, 200);
+  assert.deepEqual(await (await complete(headers, [grant])).json(), { confirmationSent: false });
+  assert.deepEqual(await (await complete(headers, [grant])).json(), { confirmationSent: false });
+  assert.equal(uploads.length, 2);
+  assert.equal(sent.length, 0);
+});
+
+test("the confirmation email uses the authorized treasurer mailbox", async () => {
+  const env = { PORTAL_GMAIL_CREDENTIALS: JSON.stringify({
+    client_id: "test-client", client_secret: "test-secret", refresh_token: "test-refresh",
+  }) };
+  const contact = { givenName: "Jane", familyName: "Example", email: "jane@example.com" };
+  const calls = [];
+  await sendConfirmation(env, contact, async (url, options) => {
+    calls.push(url);
+    if (url === "https://oauth2.googleapis.com/token") {
+      return Response.json({ access_token: "test-access" });
+    }
+    assert.equal(url, "https://gmail.googleapis.com/gmail/v1/users/treasurer%40tdwg.org/messages/send");
+    assert.equal(options.headers.Authorization, "Bearer test-access");
+    const mime = Buffer.from(JSON.parse(options.body).raw, "base64url").toString();
+    assert.match(mime, /To: jane@example\.com/);
+    assert.match(mime, /Subject: TDWG payment request received/);
+    return Response.json({ id: "test-message" });
+  });
+  assert.equal(calls.length, 2);
 });
 
 test("invalid and oversized files never reach the storage adapter", async () => {
