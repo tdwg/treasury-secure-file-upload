@@ -81,13 +81,15 @@ export function createDrive(env, request = globalThis.fetch) {
 
     async verifySubmission(folder, ids) {
       await requireIntakeFolder(folder);
-      const items = await Promise.all(ids.map(id => fileMetadata(id, "driveId,parents,trashed,mimeType")));
+      const items = await Promise.all(ids.map(id => fileMetadata(id, "driveId,parents,trashed,mimeType,name")));
       const paymentTypes = ["application/pdf", WORD_MIME];
       const receiptTypes = ["application/pdf", "image/jpeg", "image/png"];
       if (!items.every((item, index) => insideFolder(item, folder)
+          && typeof item.name === "string" && item.name.length > 0
           && (index === 0 ? paymentTypes : receiptTypes).includes(item.mimeType))) {
         throw new PortalError(400, "The uploaded documents could not be confirmed.");
       }
+      return { paymentForm: items[0].name, receipts: items.slice(1).map(item => item.name) };
     },
 
     async confirmationSent(id) {

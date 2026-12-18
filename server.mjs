@@ -151,7 +151,7 @@ export function createPortal({ drive = createDrive, email = sendConfirmation } =
       if (new Set(files).size !== files.length) {
         throw new PortalError(400, "Check your selected documents.");
       }
-      await destination.verifySubmission(session.folder, files);
+      const filenames = await destination.verifySubmission(session.folder, files);
       const record = {
         name: "Submission details.json",
         mimeType: "application/json",
@@ -163,7 +163,7 @@ export function createPortal({ drive = createDrive, email = sendConfirmation } =
       if (!created) return Response.json({ confirmationSent: await destination.confirmationSent(id) });
       let confirmationSent = false;
       try {
-        await email(env, submission.contact);
+        await email(env, { ...submission.contact, ...filenames });
         confirmationSent = true;
         await destination.markConfirmationSent(id);
       } catch {

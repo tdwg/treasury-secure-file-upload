@@ -10,10 +10,10 @@ function escapeHtml(text) {
     .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
-// Extract the template's paragraphs before inserting names so they are always literal text.
-function plainText(template) {
-  return [...template.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)]
-    .map(([, paragraph]) => paragraph.trim().replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "")
+// Strip template markup before decoding escaped names and filenames.
+function plainText(html) {
+  return [...html.matchAll(/<(p|h2)\b[^>]*>([\s\S]*?)<\/\1>/gi)]
+    .map(([, , paragraph]) => paragraph.trim().replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "")
       .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"')
       .replaceAll("&#39;", "'").replaceAll("&nbsp;", " ").replaceAll("&amp;", "&"))
     .join("\n\n");
@@ -32,8 +32,6 @@ function mimePart(type, content, headers = []) {
 
 async function confirmationMessage(contact) {
   const template = await readFile(new URL("./confirmation.html", import.meta.url), "utf8");
-  const names = /\{\{(givenName|familyName)\}\}/g;
-  const text = plainText(template).replace(names, (_, key) => contact[key]);
   const id = randomUUID();
   const images = [];
   let html = template;
@@ -47,7 +45,18 @@ async function confirmationMessage(contact) {
       `Content-Disposition: inline; filename="${file}"`,
     ]));
   }
-  html = html.replace(names, (_, key) => escapeHtml(contact[key]));
+  const receipts = contact.receipts ?? [];
+  if (!receipts.length) {
+    html = html.replace(/<!-- receipts -->[\s\S]*?<!-- \/receipts -->/, "");
+  }
+  const fields = {
+    givenName: escapeHtml(contact.givenName),
+    familyName: escapeHtml(contact.familyName),
+    paymentForm: escapeHtml(contact.paymentForm ?? "Completed payment request form"),
+    receipts: receipts.map(escapeHtml).join("<br>"),
+  };
+  html = html.replace(/\{\{(givenName|familyName|paymentForm|receipts)\}\}/g, (_, key) => fields[key]);
+  const text = plainText(html);
 
   // The HTML and its inline logos form one alternative to the plain-text receipt.
   return [
