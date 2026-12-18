@@ -1,6 +1,75 @@
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { PortalError, readBytes } from "./document.mjs";
 
 const SENDER = "treasurer@tdwg.org";
+const SUBJECT = "TDWG payment request received";
+
+function escapeHtml(text) {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+}
+
+// Extract the template's paragraphs before inserting names so they are always literal text.
+function plainText(template) {
+  return [...template.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)]
+    .map(([, paragraph]) => paragraph.trim().replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "")
+      .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"')
+      .replaceAll("&#39;", "'").replaceAll("&nbsp;", " ").replaceAll("&amp;", "&"))
+    .join("\n\n");
+}
+
+function mimePart(type, content, headers = []) {
+  const bytes = typeof content === "string" ? Buffer.from(content.replace(/\r?\n/g, "\r\n")) : content;
+  return [
+    "Content-Type: " + type,
+    ...headers,
+    "Content-Transfer-Encoding: base64",
+    "",
+    bytes.toString("base64").match(/.{1,76}/g).join("\r\n"),
+  ].join("\r\n");
+}
+
+async function confirmationMessage(contact) {
+  const template = await readFile(new URL("./confirmation.html", import.meta.url), "utf8");
+  const names = /\{\{(givenName|familyName)\}\}/g;
+  const text = plainText(template).replace(names, (_, key) => contact[key]);
+  const id = randomUUID();
+  const images = [];
+  let html = template;
+  for (const file of ["tdwg-header.png", "tdwg-footer.png"]) {
+    const path = "assets/" + file;
+    const cid = `${id}.${file}@tdwg.org`;
+    const image = await readFile(new URL(path, import.meta.url));
+    html = html.replace(`src="${path}"`, `src="cid:${cid}"`);
+    images.push("--tdwg-related", mimePart("image/png", image, [
+      `Content-ID: <${cid}>`,
+      `Content-Disposition: inline; filename="${file}"`,
+    ]));
+  }
+  html = html.replace(names, (_, key) => escapeHtml(contact[key]));
+
+  // The HTML and its inline logos form one alternative to the plain-text receipt.
+  return [
+    `From: TDWG Treasurer <${SENDER}>`,
+    `To: ${contact.email}`,
+    `Subject: ${SUBJECT}`,
+    "MIME-Version: 1.0",
+    'Content-Type: multipart/alternative; boundary="tdwg-alternative"',
+    "",
+    "--tdwg-alternative",
+    mimePart("text/plain; charset=UTF-8", text),
+    "--tdwg-alternative",
+    'Content-Type: multipart/related; type="text/html"; boundary="tdwg-related"',
+    "",
+    "--tdwg-related",
+    mimePart("text/html; charset=UTF-8", html),
+    ...images,
+    "--tdwg-related--",
+    "--tdwg-alternative--",
+    "",
+  ].join("\r\n");
+}
 
 export async function readSubmission(request) {
   const invalid = new PortalError(400, "Check your name, email address, and selected documents.");
@@ -44,24 +113,7 @@ export async function sendConfirmation(env, contact, request = globalThis.fetch)
   const { access_token: token } = await tokenResponse.json();
   if (!token) throw new Error("Missing Gmail access token.");
 
-  const message = [
-    `Dear ${contact.givenName} ${contact.familyName},`,
-    "",
-    "We have received your payment request and supporting documents through TDWG’s secure upload page.",
-    "",
-    "Thank you,",
-    "TDWG Treasurer",
-  ].join("\r\n");
-  const mime = [
-    `From: TDWG Treasurer <${SENDER}>`,
-    `To: ${contact.email}`,
-    "Subject: TDWG payment request received",
-    "MIME-Version: 1.0",
-    "Content-Type: text/plain; charset=UTF-8",
-    "Content-Transfer-Encoding: base64",
-    "",
-    Buffer.from(message).toString("base64").match(/.{1,76}/g).join("\r\n"),
-  ].join("\r\n");
+  const mime = await confirmationMessage(contact);
   const response = await request(`https://gmail.googleapis.com/gmail/v1/users/${encodeURIComponent(SENDER)}/messages/send`, {
     method: "POST",
     headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
